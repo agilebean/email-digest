@@ -6,6 +6,8 @@ import os
 
 import pytest
 
+pytest_plugins = ["agentkit.testing.hostguard"]
+
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     ci = os.environ.get("CI", "").lower() in ("1", "true", "yes")
