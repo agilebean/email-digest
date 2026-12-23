@@ -1,4 +1,4 @@
-"""LLM env preflight (DeepSeek key) and OpenCode auth.json fallback."""
+"""LLM env preflight (OpenCode Go key) and OpenCode auth.json fallback."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ import pytest
 from email_digest.llm import complete
 
 
-def test_complete_raises_clear_error_when_deepseek_key_missing(
+def test_complete_raises_clear_error_when_opencode_go_key_missing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
@@ -18,7 +18,7 @@ def test_complete_raises_clear_error_when_deepseek_key_missing(
     monkeypatch.setattr(
         "agentkit.llm._litellm._AUTH_PATH", tmp_path / "nonexistent.json"
     )
-    with pytest.raises(Exception, match="No DeepSeek API key"):
+    with pytest.raises(Exception, match="No OpenCode Go API key found"):
         complete([{"role": "user", "content": "hi"}], alias="fast")
 
 

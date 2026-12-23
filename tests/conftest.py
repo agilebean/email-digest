@@ -8,6 +8,9 @@ import pytest
 
 pytest_plugins = ["agentkit.testing.hostguard"]
 
+# No test may reach the real Claude Haiku fallback through an unmocked call.
+os.environ["AGENTKIT_LLM_FALLBACK"] = "0"
+
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     ci = os.environ.get("CI", "").lower() in ("1", "true", "yes")
