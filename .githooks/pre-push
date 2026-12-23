@@ -1,0 +1,6 @@
+#!/bin/sh
+# Refuse a push while the local agentkit, which the tests here read, differs from GitHub's
+# main, which the CI fetches (agentkit RULES.md 204).
+check="${AGENTKIT_ROOT:-$HOME/Software/Prototypes/agentkit}/scripts/agentkit_online_check.py"
+[ -f "$check" ] || exit 0
+exec python3 "$check"
