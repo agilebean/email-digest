@@ -83,3 +83,15 @@ def test_data_uri_is_unsafe() -> None:
     </body></html>"""
     with pytest.raises(UnsafeLinkError):
         extract_unsubscribe_link(html)
+
+
+def test_click_here_link_counts_when_its_address_says_unsubscribe() -> None:
+    html = """<p>No longer want these emails?
+        <a href="https://track.pstmrk.it/3/club.example%2Flist%2Funsubscribe%2F7/x">Click here</a></p>"""
+    assert extract_unsubscribe_link(html).startswith("https://track.pstmrk.it/")
+
+
+def test_unsubscribe_address_on_an_unknown_host_is_not_used() -> None:
+    html = '<a href="https://club.example/unsubscribe/7">Click here</a>'
+    with pytest.raises(NoUnsubscribeLinkError):
+        extract_unsubscribe_link(html)

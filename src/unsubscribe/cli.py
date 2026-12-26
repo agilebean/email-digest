@@ -8,11 +8,12 @@ import re
 import sys
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import date
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from unsubscribe.browser_helpers import prefetch_chromedriver
-from unsubscribe.classifier import is_unsubscribable_newsletter
+from unsubscribe.classifier import is_unsubscribable_newsletter, may_have_body_link_only
 from unsubscribe.execution import (
     debugger_address_from_env,
     print_unsubscribe_report,
@@ -20,8 +21,14 @@ from unsubscribe.execution import (
 )
 from unsubscribe.gmail_api_backend import GmailApiBackend
 from unsubscribe.gmail_backend import open_gmail_backend
-from unsubscribe.gmail_facade import GmailFacade, GmailHeaderSummary, headers_from_summary
+from unsubscribe.gmail_facade import (
+    GmailFacade,
+    GmailHeaderSummary,
+    GmailTransportError,
+    headers_from_summary,
+)
 from unsubscribe.keep_list import (
+    UNSUBSCRIBE_GRACE_DAYS,
     add_to_keep_list,
     add_to_unsubscribed_list,
     is_kept,
@@ -29,10 +36,18 @@ from unsubscribe.keep_list import (
     load_keep_list,
     load_unsubscribed_list,
     remove_from_keep_list,
+    remove_from_unsubscribed_list,
     save_keep_list,
     sender_key,
+    still_sends_after_unsubscribe,
+)
+from unsubscribe.unsubscribe_link import (
+    NoUnsubscribeLinkError,
+    UnsafeLinkError,
+    extract_unsubscribe_link,
 )
 
+DEFAULT_DAYS = 7
 DEFAULT_KEEP_LIST_PATH = Path.home() / ".unsubscribe_keep.json"
 _BODY_PREFETCH_WORKERS = 8
 _PREVIEW_WIDTH = 72
@@ -213,6 +228,78 @@ def _dedup_by_sender(
     return result
 
 
+def _sent_on(m: GmailHeaderSummary) -> date:
+    """Day the message was sent; today when its ``Date`` header cannot be read."""
+    try:
+        return parsedate_to_datetime(m.date).date()
+    except (TypeError, ValueError, OverflowError):
+        return date.today()
+
+
+def _html_by_id(facade: GmailFacade, message_ids: list[str]) -> dict[str, str]:
+    """HTML bodies; a message without one is left out."""
+    try:
+        return facade.get_message_html_bulk(message_ids)
+    except GmailTransportError:
+        pass  # The API backend fails the whole batch when one message is plain text.
+    out: dict[str, str] = {}
+    for mid in message_ids:
+        try:
+            out[mid] = facade.get_message_html(mid)
+        except GmailTransportError:
+            continue
+    return out
+
+
+def _with_body_link_only(
+    facade: GmailFacade, messages: list[GmailHeaderSummary]
+) -> list[GmailHeaderSummary]:
+    """Messages without a ``List-Unsubscribe`` header whose body has a link we can use."""
+    if not messages:
+        return []
+    html_by_id = _html_by_id(facade, [m.id for m in messages])
+    found: list[GmailHeaderSummary] = []
+    for m in messages:
+        try:
+            extract_unsubscribe_link(html_by_id.get(m.id, ""))
+        except (NoUnsubscribeLinkError, UnsafeLinkError):
+            continue
+        found.append(m)
+    return found
+
+
+def _find_newsletters(
+    facade: GmailFacade,
+    messages: list[GmailHeaderSummary],
+    skip_body: Callable[[GmailHeaderSummary], bool],
+) -> list[GmailHeaderSummary]:
+    """Newest newsletter per sender: by header first, then by a link in the body.
+
+    ``skip_body`` names senders that will not be shown, so their bodies are not fetched.
+    """
+    newest_first = _sort_messages(messages)
+    by_header = _dedup_by_sender(
+        [
+            m
+            for m in newest_first
+            if is_unsubscribable_newsletter(
+                headers_from_summary(m), has_body_unsubscribe_link=False
+            )
+        ]
+    )
+    seen = {sender_key(m.from_) for m in by_header}
+    unclear = _dedup_by_sender(
+        [
+            m
+            for m in newest_first
+            if sender_key(m.from_) not in seen
+            and may_have_body_link_only(headers_from_summary(m))
+            and not skip_body(m)
+        ]
+    )
+    return _sort_messages(by_header + _with_body_link_only(facade, unclear))
+
+
 def _body_preview_lines(
     text: str,
     *,
@@ -350,7 +437,7 @@ def run_check(
         print()
 
     if unsub_data:
-        _print_box("Previously unsubscribed (will not be asked):")
+        _print_box("Previously unsubscribed (asked again if they still send):")
         for idx, sk in enumerate(sorted(unsub_data.keys()), start=1):
             meta = unsub_data[sk]
             subj = meta.get("subject", "")
@@ -372,18 +459,35 @@ def run_check(
     all_messages = list(messages)
     selected_for_unsub: list[tuple[int | None, GmailHeaderSummary]] = []
     try:
+
+        def _left_quietly(m: GmailHeaderSummary) -> bool:
+            return is_unsubscribed(unsub_data, m.from_) and not (
+                still_sends_after_unsubscribe(unsub_data, m.from_, _sent_on(m))
+            )
+
+        newsletters = _find_newsletters(
+            facade,
+            all_messages,
+            skip_body=lambda m: is_kept(keep_data, m.from_) or _left_quietly(m),
+        )
+        kept_senders = [m for m in newsletters if is_kept(keep_data, m.from_)]
+        left_senders = [
+            m for m in newsletters if not is_kept(keep_data, m.from_) and _left_quietly(m)
+        ]
         candidates = [
             m
-            for m in messages
-            if is_unsubscribable_newsletter(
-                headers_from_summary(m),
-                has_body_unsubscribe_link=False,
-            )
-            and not is_kept(keep_data, m.from_)
-            and not is_unsubscribed(unsub_data, m.from_)
+            for m in newsletters
+            if not is_kept(keep_data, m.from_) and not _left_quietly(m)
         ]
-        candidates = _sort_messages(candidates)
-        candidates = _dedup_by_sender(candidates)
+        still_sending = {m.id for m in candidates if is_unsubscribed(unsub_data, m.from_)}
+        print(
+            f"Newsletter senders in the last {days} days: {len(newsletters)}. "
+            f"To review: {len(candidates) - len(still_sending)} new, "
+            f"{len(still_sending)} still sending after you unsubscribed. "
+            f"Not shown: {len(kept_senders)} you kept, "
+            f"{len(left_senders)} you unsubscribed from in the last "
+            f"{UNSUBSCRIBE_GRACE_DAYS} days."
+        )
         numbered: list[tuple[int, GmailHeaderSummary]] = list(
             enumerate(candidates, start=1)
         )
@@ -406,7 +510,8 @@ def run_check(
                     summary = substantive_list_summary(m.snippet or "", "")
                     if not summary:
                         summary = "(no preview)"
-                    print(f"  {num}. {m.from_} : {m.subject} :: {summary}")
+                    again = " (you unsubscribed, still sending)" if m.id in still_sending else ""
+                    print(f"  {num}. {m.from_}{again} : {m.subject} :: {summary}")
                 print()
 
                 stop_walkthrough = False
@@ -433,6 +538,8 @@ def run_check(
                         )
                         if action == "":
                             add_to_keep_list(keep_list_path, m.from_, m.subject)
+                            if m.id in still_sending:
+                                remove_from_unsubscribed_list(unsub_path, m.from_)
                             keep_data = load_keep_list(keep_list_path)
                             break
                         if action == "u":
@@ -582,8 +689,8 @@ def _check_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--days",
         type=int,
-        default=3,
-        help="Gmail newer_than:Nd (default: 3).",
+        default=DEFAULT_DAYS,
+        help=f"Gmail newer_than:Nd (default: {DEFAULT_DAYS}).",
     )
     return parser
 

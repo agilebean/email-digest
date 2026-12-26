@@ -4,7 +4,7 @@ plus unsubscribed-list (~/.unsubscribed.json) for senders already unsubscribed f
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
@@ -93,6 +93,10 @@ def merge_keep_list(path: Path, fragment: dict[str, Any]) -> None:
 
 DEFAULT_UNSUBSCRIBED_PATH = Path.home() / ".unsubscribed.json"
 
+#: How long a sender may take to act on an unsubscribe. US law (CAN-SPAM) allows ten
+#: business days, so mail that arrives later means the unsubscribe did not work.
+UNSUBSCRIBE_GRACE_DAYS = 14
+
 
 def _load_json(path: Path) -> dict[str, dict]:
     if not path.is_file():
@@ -131,3 +135,26 @@ def add_to_unsubscribed_list(
     data = _load_json(p)
     data[key] = {"subject": subject, "date_unsubscribed": date.today().isoformat()}
     _save_json(p, data)
+
+
+def still_sends_after_unsubscribe(
+    data: dict[str, dict], from_header: str, sent_on: date
+) -> bool:
+    """True when *from_header* is recorded as unsubscribed and mailed after the grace period."""
+    key = sender_key(from_header)
+    if key is None or key not in data:
+        return False
+    try:
+        left_on = date.fromisoformat(str(data[key].get("date_unsubscribed", "")))
+    except ValueError:
+        return True
+    return sent_on > left_on + timedelta(days=UNSUBSCRIBE_GRACE_DAYS)
+
+
+def remove_from_unsubscribed_list(path: Path | None, from_header: str) -> None:
+    """Forget an unsubscribe, for a sender the user now keeps (the two lists stay disjoint)."""
+    key = sender_key(from_header)
+    p = path or DEFAULT_UNSUBSCRIBED_PATH
+    data = _load_json(p)
+    if key is not None and data.pop(key, None) is not None:
+        _save_json(p, data)

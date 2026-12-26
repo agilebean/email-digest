@@ -118,7 +118,7 @@ def test_run_check_renders_boxed_sections(capsys, tmp_path: Path) -> None:
     assert "┌" in out
     assert "└" in out
     assert "│ Previously kept (will not be asked):" in out
-    assert "│ Previously unsubscribed (will not be asked):" in out
+    assert "│ Previously unsubscribed (asked again if they still send):" in out
     assert "│ New newsletters (last 3 days):" in out
     assert "┌─ #1 " in out
     assert "│ [Enter] keep   [u] unsubscribe   [q] quit walkthrough" in out
@@ -305,7 +305,7 @@ def test_main_empty_argv_defaults_to_check(
     monkeypatch.setattr("unsubscribe.cli.GmailFacade", MagicMock())
 
     assert main([]) == 0
-    assert seen.get("days") == 3
+    assert seen.get("days") == 7
 
 
 def test_main_flag_first_runs_check_workflow(
@@ -530,3 +530,113 @@ def test_dedup_by_sender_keeps_most_recent_only(capsys, tmp_path: Path) -> None:
     data = json.loads(k.read_text(encoding="utf-8"))
     assert "nl@example.com" in data
     assert data["nl@example.com"]["subject"] == "Newer issue"
+
+
+def _scan(
+    tmp_path: Path,
+    messages: list[GmailHeaderSummary],
+    keys: list[str],
+    *,
+    unsubscribed: dict[str, dict[str, str]] | None = None,
+    html: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """Run the check on *messages* with scripted keys; return the keep and unsubscribed files."""
+    k = tmp_path / ".unsubscribe_keep.json"
+    gone = tmp_path / ".unsubscribed.json"
+    gone.write_text(json.dumps(unsubscribed or {}), encoding="utf-8")
+    fb = _FakeBackend(messages)
+    bodies = html or {}
+    fb.get_message_html_bulk = lambda ids, max_workers=None: {  # type: ignore[attr-defined]
+        i: bodies[i] for i in ids if i in bodies
+    }
+    inputs = iter(keys)
+    run_check(
+        7,
+        facade=GmailFacade(fb),
+        keep_list_path=k,
+        unsubscribed_list_path=gone,
+        input_fn=lambda _p="": next(inputs),
+        skip_automation=True,
+    )
+    return k, gone
+
+
+def _no_header(mid: str, *, from_: str, subject: str) -> GmailHeaderSummary:
+    return GmailHeaderSummary(
+        id=mid,
+        thread_id="t",
+        from_=from_,
+        subject=subject,
+        date="Wed, 10 Jan 2024 12:00:00 +0000",
+        snippet="sn",
+        list_unsubscribe=None,
+        list_unsubscribe_post=None,
+    )
+
+
+_LEFT = {"nl@shop.example": {"subject": "Old", "date_unsubscribed": "2024-01-01"}}
+
+
+def test_sender_still_mailing_after_unsubscribe_is_offered_again(tmp_path: Path, capsys) -> None:
+    late = _msg("m", from_="Shop <nl@shop.example>", subject="Sale", date="Tue, 16 Jan 2024 08:00:00 +0000")
+    _scan(tmp_path, [late], ["u"], unsubscribed=_LEFT)
+    out = capsys.readouterr().out
+    assert "1. Shop <nl@shop.example> (you unsubscribed, still sending) : Sale" in out
+    assert "1 still sending after you unsubscribed" in out
+
+
+def test_sender_within_grace_after_unsubscribe_stays_hidden(tmp_path: Path, capsys) -> None:
+    soon = _msg("m", from_="Shop <nl@shop.example>", subject="Sale", date="Mon, 15 Jan 2024 08:00:00 +0000")
+    _scan(tmp_path, [soon], [], unsubscribed=_LEFT)
+    out = capsys.readouterr().out
+    assert "No new newsletters" in out
+    assert "1 you unsubscribed from in the last 14 days" in out
+
+
+def test_keeping_a_sender_that_still_mails_clears_the_unsubscribe_record(tmp_path: Path) -> None:
+    late = _msg("m", from_="Shop <nl@shop.example>", subject="Sale", date="Tue, 16 Jan 2024 08:00:00 +0000")
+    k, gone = _scan(tmp_path, [late], ["", ""], unsubscribed=_LEFT)
+    assert "nl@shop.example" in json.loads(k.read_text(encoding="utf-8"))
+    assert json.loads(gone.read_text(encoding="utf-8")) == {}
+
+
+def test_newsletter_with_only_a_body_link_is_found(tmp_path: Path, capsys) -> None:
+    link = '<p><a href="https://x.list-manage.com/u/1">Unsubscribe</a></p>'
+    messages = [
+        _no_header("club", from_="Club <news@club.example>", subject="January classes"),
+        _no_header("friend", from_="Ann <ann@mail.example>", subject="Fwd: January classes"),
+        _no_header("bank", from_="Bank <info@bank.example>", subject="Your security code"),
+        _no_header("plain", from_="Bob <bob@mail.example>", subject="Lunch?"),
+    ]
+    html = {"club": link, "friend": link, "bank": link, "plain": "<p>Noon?</p>"}
+    _scan(tmp_path, messages, ["u"], html=html)
+    out = capsys.readouterr().out
+    assert "1. Club <news@club.example> : January classes" in out
+    assert "Newsletter senders in the last 7 days: 1. To review: 1 new" in out
+
+
+def test_one_plain_text_mail_does_not_hide_the_body_links(tmp_path: Path, capsys) -> None:
+    """The API backend raises for the whole batch when one message has no HTML."""
+
+    class _Api(_FakeBackend):
+        def get_message_html_bulk(self, ids: list[str], max_workers: int | None = None):
+            return {i: self.get_message_html(i) for i in ids}
+
+        def get_message_html(self, message_id: str) -> str:
+            if message_id == "plain":
+                raise RuntimeError("No text/html part")
+            return '<a href="https://x.list-manage.com/u/1">Unsubscribe</a>'
+
+    messages = [
+        _no_header("plain", from_="Bob <bob@mail.example>", subject="Lunch?"),
+        _no_header("club", from_="Club <news@club.example>", subject="January classes"),
+    ]
+    run_check(
+        7,
+        facade=GmailFacade(_Api(messages)),
+        keep_list_path=tmp_path / "k.json",
+        unsubscribed_list_path=tmp_path / "u.json",
+        input_fn=lambda _p="": "u",
+        skip_automation=True,
+    )
+    assert "1. Club <news@club.example>" in capsys.readouterr().out

@@ -24,6 +24,9 @@ _REVIEWER_RESOLVED_SUBJECT_KW: tuple[str, ...] = (
 )
 
 
+_REPLY_PREFIXES: tuple[str, ...] = ("re:", "fw:", "fwd:", "aw:", "wg:")
+
+
 def _normalize_headers(headers: dict[str, str]) -> dict[str, str]:
     return {name.strip().lower(): value for name, value in headers.items()}
 
@@ -103,6 +106,20 @@ def _bulk_marketing(norm: dict[str, str]) -> bool:
     if (norm.get("list-unsubscribe-post") or "").strip():
         return True
     return False
+
+
+def may_have_body_link_only(headers: dict[str, str]) -> bool:
+    """
+    True when the body is worth opening for an unsubscribe link: no ``List-Unsubscribe``
+    header, not transactional, and not a reply or a forward, whose quoted text can hold
+    somebody else's link.
+    """
+    norm = _normalize_headers(headers)
+    if _has_unsubscribe_path(norm, has_body_unsubscribe_link=False):
+        return False
+    if (norm.get("subject") or "").strip().lower().startswith(_REPLY_PREFIXES):
+        return False
+    return not _transactional(norm)
 
 
 def is_unsubscribable_newsletter(

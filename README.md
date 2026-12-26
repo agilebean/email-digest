@@ -56,8 +56,10 @@ items are sent through automated one-click + browser unsubscribe.
 **`digest cost`** reports LLM API usage from the SQLite cache.
 
 **`unsubscribe`** scans the last `--days` days
-of Gmail (default 3, up to the 500 newest messages), shortlists newsletters with
-unsubscribe links, and walks through them interactively. Fetches are paced to stay
+of the Gmail inbox (default 7, up to the 500 newest messages), shortlists newsletters with
+an unsubscribe header or a usable unsubscribe link in the body, and walks through them
+interactively. A sender you unsubscribed from comes back on the list when it still sends
+mail 14 days later. Fetches are paced to stay
 within Gmail's per-user quota, so a 4-week scan takes a couple of minutes.
 **[Enter]** keeps a sender, **[u]** marks it for unsubscribe, **[q]** stops the
 walkthrough. `unsubscribe reauth` regenerates the OAuth token via the browser.

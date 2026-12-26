@@ -6,7 +6,7 @@ import ipaddress
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 __all__ = [
     "NoUnsubscribeLinkError",
@@ -44,6 +44,7 @@ _ALLOWED_BASE_DOMAINS: frozenset[str] = frozenset(
         "convertkit.com",
         "constantcontact.com",
         "sendgrid.net",
+        "pstmrk.it",  # Postmark's click-tracking host
         "klaviyo.com",
         "createsend.com",
         "ccsend.com",
@@ -202,6 +203,13 @@ def extract_unsubscribe_link(html: str) -> str:
     href = _extract_link_by_context(html, "unsubscribe")
     if href is not None:
         return href
+
+    # "Click here" says nothing, but the address behind it can name the action.
+    for href, _text, _title, _aria in collector.links:
+        if "unsubscribe" not in unquote(href).lower():
+            continue
+        if _href_unsafe_details(href) is None and _host_allowed(urlparse(href).hostname):
+            return href
 
     raise NoUnsubscribeLinkError(
         "No allowlisted HTTPS unsubscribe link found in the message body. "
